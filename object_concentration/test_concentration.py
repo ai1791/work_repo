@@ -1,15 +1,17 @@
 import tempfile
 import unittest
+from contextlib import redirect_stderr
+from io import StringIO
 from pathlib import Path
 
 import numpy as np
 
-from object_concentration.avi import read_avi, write_avi
+from object_concentration.avi import read_avi, read_avi_fps, write_avi
 from object_concentration.detect import detect_frame, measure_frames
 from object_concentration.gaze import gaze_for_points, read_gaze, score_gaze, write_gaze
 from object_concentration.generate import SAMPLE_OFFSETS, Scene, render_frame, render_trajectory
 from object_concentration.metric import summarize
-from object_concentration.video import read_video
+from object_concentration.video import read_video, video_fps
 
 
 class MetricTests(unittest.TestCase):
@@ -160,6 +162,155 @@ class AviTests(unittest.TestCase):
         self.assertEqual(result.frames, 3)
         self.assertEqual(result.missed, 0)
         self.assertEqual(result.on_line, 2)
+
+    def test_fps_comes_from_avi_header(self) -> None:
+        frame = np.zeros((8, 8, 3), dtype=np.uint8)
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "clip.avi"
+            write_avi(path, [frame], fps=8)
+            self.assertEqual(read_avi_fps(path), 8.0)
+            self.assertEqual(video_fps(path), 8.0)
+            other = Path(folder) / "note.txt"
+            other.write_text("no", encoding="utf-8")
+            self.assertIsNone(read_avi_fps(other))
+
+
+class GazeTrackingTests(unittest.TestCase):
+    def test_yunet_face_uses_eye_points(self) -> None:
+        from object_concentration.track import pupils_in_face
+
+        gray = np.full((160, 200), 220, dtype=np.uint8)
+        gray[56:64, 76:84] = 5
+        gray[56:64, 116:124] = 5
+        face = (50, 30, 100, 80, 80, 60, 120, 60)
+        ratio_x, ratio_y = pupils_in_face(gray, face)
+        self.assertAlmostEqual(ratio_x, 0.5, delta=0.08)
+        self.assertAlmostEqual(ratio_y, 0.5, delta=0.08)
+        self.assertIsNone(pupils_in_face(gray, (50, 30, 100, 80, 0, 0, 0, 0)))
+
+    def test_pupil_is_the_dark_spot(self) -> None:
+        from object_concentration.track import pupil_ratio
+
+        gray = np.full((40, 60), 220, dtype=np.uint8)
+        gray[16:24, 28:40] = 5
+        ratio_x, ratio_y = pupil_ratio(gray)
+        self.assertAlmostEqual(ratio_x, 33.5 / 60, places=2)
+        self.assertAlmostEqual(ratio_y, 19.5 / 40, places=2)
+        self.assertIsNone(pupil_ratio(np.full((30, 40), 128, dtype=np.uint8)))
+        self.assertIsNone(pupil_ratio(np.zeros((5, 5), dtype=np.uint8)))
+
+    def test_pick_eyes_drops_overlap_and_tiny_boxes(self) -> None:
+        from object_concentration.track import pick_eyes
+
+        eyes = [(0, 0, 20, 10), (4, 0, 30, 12), (80, 0, 28, 12), (2, 2, 5, 5)]
+        picked = pick_eyes(eyes, face_w=160, face_h=80)
+        self.assertEqual(picked, [(4, 0, 30, 12), (80, 0, 28, 12)])
+
+    def test_iris_ratio_uses_image_left_to_right(self) -> None:
+        from object_concentration.track import iris_ratio
+
+        class Mark:
+            def __init__(self, x: float, y: float) -> None:
+                self.x = x
+                self.y = y
+
+        marks = [Mark(0.5, 0.5) for _ in range(478)]
+        marks[33] = Mark(0.20, 0.40)
+        marks[133] = Mark(0.40, 0.40)
+        marks[159] = Mark(0.30, 0.30)
+        marks[145] = Mark(0.30, 0.50)
+        marks[468] = Mark(0.25, 0.35)
+        marks[362] = Mark(0.80, 0.40)
+        marks[263] = Mark(0.60, 0.40)
+        marks[386] = Mark(0.70, 0.30)
+        marks[374] = Mark(0.70, 0.50)
+        marks[473] = Mark(0.65, 0.35)
+        ratio_x, ratio_y = iris_ratio(marks)
+        self.assertAlmostEqual(ratio_x, 0.25)
+        self.assertAlmostEqual(ratio_y, 0.25)
+        self.assertIsNone(iris_ratio(marks[:10]))
+
+    def test_tobii_averages_valid_eyes(self) -> None:
+        from object_concentration.track import tobii_gaze_point
+
+        both = tobii_gaze_point(
+            {
+                "left_gaze_point_validity": 1,
+                "left_gaze_point_on_display_area": (0.2, 0.4),
+                "right_gaze_point_validity": 1,
+                "right_gaze_point_on_display_area": (0.4, 0.6),
+            }
+        )
+        self.assertAlmostEqual(both[0], 0.3)
+        self.assertAlmostEqual(both[1], 0.5)
+        lost = tobii_gaze_point(
+            {
+                "left_gaze_point_validity": 0,
+                "left_gaze_point_on_display_area": (0.2, 0.4),
+                "right_gaze_point_validity": 1,
+                "right_gaze_point_on_display_area": (float("nan"), 0.2),
+            }
+        )
+        self.assertIsNone(lost)
+
+    def test_calibration_map_and_lost_frames(self) -> None:
+        from object_concentration.capture import _fill_leading, resolve_point
+        from object_concentration.track import fit_gaze_map, identity_map, smooth_gaze
+
+        samples = []
+        for tracker_x, tracker_y in ((0.2, 0.2), (0.8, 0.2), (0.2, 0.8), (0.8, 0.8), (0.5, 0.5)):
+            samples.append((tracker_x, tracker_y, 100 + 800 * tracker_x, 50 + 400 * tracker_y))
+        gaze_map = fit_gaze_map(samples, width=1000, height=500)
+        self.assertEqual(gaze_map.apply(0.5, 0.5), (500, 250))
+        self.assertEqual(identity_map(100, 50).apply(2.0, -1.0), (99, 0))
+        self.assertIsNone(identity_map(100, 50).apply(float("nan"), 0.2))
+        with self.assertRaises(ValueError):
+            fit_gaze_map([(0.5, 0.5, 0, 0), (0.5, 0.5, 10, 10), (0.5, 0.5, 20, 0)], 100, 100)
+        with self.assertRaises(ValueError):
+            fit_gaze_map([(0.2, 0.2, 1, 1), (0.8, 0.2, 2, 1), (float("nan"), 0.8, 3, 3)], 100, 100)
+        self.assertEqual(smooth_gaze(None, (10, 20)), (10.0, 20.0))
+        self.assertEqual(smooth_gaze((0.0, 0.0), (10, 10), alpha=0.5), (5.0, 5.0))
+
+        point, smoothed, missed = resolve_point(None, identity_map(100, 80), None, 100, 80)
+        self.assertEqual((point, smoothed, missed), ((50, 40), None, 1))
+        point, smoothed, missed = resolve_point((0.0, 0.0), identity_map(100, 80), None, 100, 80)
+        self.assertEqual(missed, 0)
+        self.assertEqual(point, (0, 0))
+        held, held_smooth, held_miss = resolve_point(None, identity_map(100, 80), smoothed, 100, 80)
+        self.assertEqual(held_miss, 1)
+        self.assertEqual(held, point)
+        self.assertEqual(held_smooth, smoothed)
+        self.assertEqual(
+            _fill_leading([(50, 40), (50, 40), (10, 12), (11, 12)], [True, True, False, False]),
+            [(10, 12), (10, 12), (10, 12), (11, 12)],
+        )
+
+    def test_capture_command_stops_before_opening_a_camera(self) -> None:
+        from object_concentration.__main__ import main
+
+        errors = StringIO()
+        with redirect_stderr(errors):
+            code = main(["capture", "missing.avi", "--no-calibrate"])
+        self.assertEqual(code, 1)
+        self.assertIn("Tobii", errors.getvalue())
+
+        with tempfile.TemporaryDirectory() as folder:
+            missing = Path(folder) / "no-such.avi"
+            errors = StringIO()
+            with redirect_stderr(errors):
+                code = main(["capture", str(missing), "--fullscreen"])
+            self.assertEqual(code, 1)
+            self.assertIn("не найдено", errors.getvalue())
+
+        frame = np.zeros((8, 8, 3), dtype=np.uint8)
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "clip.avi"
+            write_avi(path, [frame, frame], fps=5)
+            errors = StringIO()
+            with redirect_stderr(errors):
+                code = main(["capture", str(path), "--fps", "0"])
+            self.assertEqual(code, 1)
+            self.assertIn("Частота", errors.getvalue())
 
 
 if __name__ == "__main__":

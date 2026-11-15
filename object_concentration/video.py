@@ -6,7 +6,29 @@ from pathlib import Path
 
 import numpy as np
 
-from object_concentration.avi import UnsupportedAvi, read_avi
+from object_concentration.avi import UnsupportedAvi, read_avi, read_avi_fps
+
+
+def video_fps(path: str | Path, default: float = 10.0) -> float:
+    """Частота показа: из заголовка AVI, иначе из OpenCV, иначе default."""
+    file_path = Path(path)
+    found = read_avi_fps(file_path)
+    if found is not None and found > 0:
+        return found
+    try:
+        import cv2
+    except ImportError:
+        return default
+    capture = cv2.VideoCapture(str(file_path))
+    try:
+        if not capture.isOpened():
+            return default
+        fps = float(capture.get(cv2.CAP_PROP_FPS))
+    finally:
+        capture.release()
+    if fps > 1.0:
+        return fps
+    return default
 
 
 def read_video(path: str | Path) -> list[np.ndarray]:

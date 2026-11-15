@@ -5,6 +5,7 @@ import sys
 from pathlib import Path
 
 from object_concentration import format_report, measure_video
+from object_concentration.capture import capture_gaze
 from object_concentration.detect import detect_frame
 from object_concentration.gaze import format_gaze_report, gaze_path_for, read_gaze, score_gaze
 from object_concentration.generate import generate_video
@@ -30,8 +31,55 @@ def main(argv: list[str] | None = None) -> int:
 
     generate = commands.add_parser("generate", help="Собрать пример видео с движением объекта")
     generate.add_argument("-o", "--output", type=Path, default=Path("object_concentration/sample.avi"))
-    generate.add_argument("--fps", type=int, default=10)
+    generate.add_argument(
+        "--fps",
+        type=int,
+        default=3,
+        help="Частота кадров. Меньше — объект медленнее едет по полю",
+    )
     generate.add_argument("--preview", type=Path, default=None, help="Каталог для нескольких кадров PNG")
+
+    capture = commands.add_parser(
+        "capture",
+        help="Показать видео и записать взгляд с веб-камеры или айтрекера",
+    )
+    capture.add_argument("video", type=Path)
+    capture.add_argument(
+        "-o",
+        "--output",
+        type=Path,
+        default=None,
+        help="CSV взгляда, по умолчанию рядом с видео: имя.gaze.csv",
+    )
+    capture.add_argument("--camera", type=int, default=0, help="Номер веб-камеры")
+    capture.add_argument(
+        "--tracker",
+        choices=("webcam", "mediapipe", "tobii"),
+        default="webcam",
+        help="webcam — зрачок с веб-камеры; mediapipe — радужка; tobii — айтрекер Tobii",
+    )
+    capture.add_argument(
+        "--model",
+        type=Path,
+        default=None,
+        help="Файл face_landmarker.task, если не скачивать его для MediaPipe",
+    )
+    capture.add_argument("--fps", type=float, default=None, help="Скорость показа, иначе из видео")
+    capture.add_argument(
+        "--fullscreen",
+        action="store_true",
+        help="Калибровка и ролик на весь экран. Так и есть, если не указан --windowed",
+    )
+    capture.add_argument(
+        "--windowed",
+        action="store_true",
+        help="Оставить калибровку и ролик в обычном окне",
+    )
+    capture.add_argument(
+        "--no-calibrate",
+        action="store_true",
+        help="Только для Tobii: ролик на весь экран, взгляд как доля экрана",
+    )
 
     measure = commands.add_parser("measure", help="Посчитать степень концентрации по видео")
     measure.add_argument("video", type=Path)
@@ -57,6 +105,22 @@ def main(argv: list[str] | None = None) -> int:
             print(f"Видео: {args.output}")
             print(f"Взгляд: {gaze_path_for(args.output)}")
             return 0
+        if args.command == "capture":
+            result = capture_gaze(
+                args.video,
+                output=args.output,
+                camera=args.camera,
+                tracker_name=args.tracker,
+                fps=args.fps,
+                calibrate=not args.no_calibrate,
+                model=args.model,
+                fullscreen=args.fullscreen or not args.windowed,
+            )
+            print(f"Кадров: {result.frames}")
+            print(f"Взгляд: {result.path}")
+            print(f"Кадров без чтения взгляда: {result.lost}")
+            print(f"Трекер: {result.tracker}")
+            return 0
         if args.gaze is not None and args.no_gaze:
             raise ValueError("Укажите либо --gaze, либо --no-gaze")
         gaze_file = _gaze_file(args)
@@ -79,7 +143,7 @@ def main(argv: list[str] | None = None) -> int:
                     mark = "да" if abs(error) <= half else "нет"
                     print(f"{index}\t{error:.2f}\t{mark}")
         return 0
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, RuntimeError) as exc:
         print(str(exc), file=sys.stderr)
         return 1
 

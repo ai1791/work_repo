@@ -1,1 +1,2 @@
 numpy>=1.24
+# съёмка взгляда: requirements-capture.txt

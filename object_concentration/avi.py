@@ -129,6 +129,24 @@ def _iter_chunks(data: bytes, start: int, end: int):
         pos = payload_end + (size & 1)
 
 
+def read_avi_fps(path: str | Path) -> float | None:
+    """Частота кадров несжатого AVI этой программы. Для других файлов — None."""
+    file_path = Path(path)
+    with file_path.open("rb") as handle:
+        header = handle.read(12)
+        if len(header) < 12 or header[:4] != b"RIFF" or header[8:12] != b"AVI ":
+            return None
+        # avih стоит в начале hdrl, далеко в кадры не заглядываем
+        chunk = handle.read(8192)
+    marker = chunk.find(b"avih")
+    if marker < 0 or marker + 12 > len(chunk):
+        return None
+    usec = struct.unpack_from("<I", chunk, marker + 8)[0]
+    if usec <= 0:
+        return None
+    return 1_000_000 / usec
+
+
 def read_avi(path: str | Path) -> list[np.ndarray]:
     data = Path(path).read_bytes()
     if len(data) < 12 or data[:4] != b"RIFF" or data[8:12] != b"AVI ":

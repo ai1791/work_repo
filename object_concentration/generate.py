@@ -124,7 +124,7 @@ def draw_gaze(frame: np.ndarray, gaze_x: int, gaze_y: int) -> np.ndarray:
 
 def generate_video(
     path: str | Path,
-    fps: int = 10,
+    fps: int = 3,
     scene: Scene | None = None,
     offsets: tuple[int, ...] = SAMPLE_OFFSETS,
     preview_dir: str | Path | None = None,
