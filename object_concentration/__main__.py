@@ -1,15 +1,24 @@
 from __future__ import annotations
 
 import argparse
+import math
 import sys
 from pathlib import Path
 
 from object_concentration import format_report, measure_video
 from object_concentration.capture import capture_gaze
 from object_concentration.detect import detect_frame
-from object_concentration.gaze import format_gaze_report, gaze_path_for, read_gaze, score_gaze
+from object_concentration.features import EyeSample, baseline_pupil, window_features
+from object_concentration.gaze import (
+    format_gaze_report,
+    gaze_path_for,
+    read_eye_table,
+    read_gaze,
+    score_gaze,
+)
 from object_concentration.generate import generate_video
-from object_concentration.video import read_video
+from object_concentration.state_report import assess, format_state_report
+from object_concentration.video import read_video, video_fps
 
 
 def _gaze_file(args: argparse.Namespace) -> Path | None:
@@ -21,6 +30,34 @@ def _gaze_file(args: argparse.Namespace) -> Path | None:
     if sibling.is_file():
         return sibling
     return None
+
+
+def _state_windows(samples: list[EyeSample]) -> int:
+    """Сколько раз окно 10 с есть, если конец хвоста сдвигать к началу шагом 1 с."""
+    ordered = sorted(
+        (sample for sample in samples if math.isfinite(sample.t)),
+        key=lambda sample: sample.t,
+    )
+    if not ordered:
+        return 0
+    baseline = baseline_pupil(samples)
+    first = ordered[0].t
+    last = ordered[-1].t
+    if not math.isfinite(first) or not math.isfinite(last):
+        return 0
+    count = 0
+    cursor = len(ordered)
+    step = 0
+    while True:
+        mark = last - step
+        if mark < first - 1e-9:
+            break
+        while cursor > 0 and ordered[cursor - 1].t > mark + 1e-9:
+            cursor -= 1
+        if cursor and window_features(ordered[:cursor], baseline) is not None:
+            count += 1
+        step += 1
+    return count
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -133,6 +170,9 @@ def main(argv: list[str] | None = None) -> int:
             gaze = score_gaze(hits, read_gaze(gaze_file), result.target_y, result.line_spacing_px)
             print()
             print(format_gaze_report(gaze))
+            eye_samples = read_eye_table(gaze_file, video_fps(args.video))
+            print()
+            print(format_state_report(assess(eye_samples), _state_windows(eye_samples)), end="")
         if args.trace:
             print("Кадр\tошибка_px\tна_линии")
             half = result.line_spacing_px / 2.0

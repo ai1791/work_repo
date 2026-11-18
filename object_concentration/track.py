@@ -18,9 +18,13 @@ from pathlib import Path
 
 import numpy as np
 
+from object_concentration.features import LOW_OPEN
+
 # Радужка и контур глаза в Face Landmarker / Face Mesh с refine_landmarks
 _IRIS_LEFT = 468
 _IRIS_RIGHT = 473
+_LEFT_IRIS_RING = (469, 470, 471, 472)
+_RIGHT_IRIS_RING = (474, 475, 476, 477)
 _LEFT_CORNERS = (33, 133)
 _LEFT_LIDS = (159, 145)
 _RIGHT_CORNERS = (362, 263)
@@ -34,6 +38,19 @@ _YUNET_URL = (
     "https://github.com/opencv/opencv_zoo/raw/main/models/"
     "face_detection_yunet/face_detection_yunet_2023mar.onnx"
 )
+
+
+@dataclass(frozen=True)
+class TrackSample:
+    """Один съём: точка взгляда и то, что источник знает про веко и зрачок."""
+
+    point: tuple[float, float] | None
+    openness: float | None
+    pupil: float | None
+    blink: bool | None
+
+
+_NO_TRACK = TrackSample(None, None, None, None)
 
 
 @dataclass(frozen=True)
@@ -126,6 +143,14 @@ def smooth_gaze(
 
 def pupil_ratio(gray: np.ndarray) -> tuple[float, float] | None:
     """Центр тёмного пятна внутри глаза, доли ширины и высоты фрагмента."""
+    measured = _pupil_spot(gray)
+    if measured is None:
+        return None
+    return measured[0]
+
+
+def _pupil_spot(gray: np.ndarray) -> tuple[tuple[float, float], float] | None:
+    """Центр пятна и доля его площади в том же ROI, что считает pupil_ratio."""
     if gray.ndim != 2 or gray.size == 0:
         return None
     height, width = gray.shape
@@ -145,10 +170,11 @@ def pupil_ratio(gray: np.ndarray) -> tuple[float, float] | None:
     ys, xs = np.nonzero(mask)
     if xs.size < 4 or xs.size > 0.45 * roi.size:
         return None
-    return (
+    point = (
         float(xs.mean() + margin_x) / width,
         float(ys.mean() + margin_y) / height,
     )
+    return point, float(xs.size) / float(roi.size)
 
 
 def pick_eyes(
@@ -231,28 +257,7 @@ def open_tracker(name: str, camera: int = 0, model: Path | None = None):
 
 def pupils_in_face(gray: np.ndarray, face) -> tuple[float, float] | None:
     """Доля зрачка в окне вокруг каждого глаза. face — строка YuNet: x, y, w, h и точки глаз."""
-    if gray.ndim != 2 or len(face) < 8:
-        return None
-    face_x, face_y, face_w, face_h = (float(face[0]), float(face[1]), float(face[2]), float(face[3]))
-    if face_w < 20 or face_h < 20:
-        return None
-    ratios: list[tuple[float, float]] = []
-    for index in (4, 6):
-        eye_x, eye_y = float(face[index]), float(face[index + 1])
-        if not _eye_on_face(eye_x, eye_y, face_x, face_y, face_w, face_h):
-            continue
-        patch = _eye_patch(gray, eye_x, eye_y, face_w)
-        if patch is None:
-            continue
-        ratio = pupil_ratio(patch)
-        if ratio is not None:
-            ratios.append(ratio)
-    if not ratios:
-        return None
-    return (
-        sum(item[0] for item in ratios) / len(ratios),
-        sum(item[1] for item in ratios) / len(ratios),
-    )
+    return _face_track(gray, face).point
 
 
 class WebcamTracker:
@@ -290,53 +295,57 @@ class WebcamTracker:
         self._cap = open_camera(camera_index=self.camera)
 
     def read(self) -> tuple[float, float] | None:
+        return self.read_sample().point
+
+    def read_sample(self) -> TrackSample:
         if self._cap is None or self._cv2 is None:
-            return None
+            return _NO_TRACK
         ok, frame = self._cap.read()
         if not ok or frame is None:
-            return None
+            return _NO_TRACK
         if self._yunet is not None:
-            return self._read_yunet(frame)
+            return self._sample_yunet(frame)
         if self._face is None or self._eye is None:
-            return None
-        return self._read_haar(frame)
+            return _NO_TRACK
+        return self._sample_haar(frame)
 
-    def _read_haar(self, frame: np.ndarray) -> tuple[float, float] | None:
+    def _sample_haar(self, frame: np.ndarray) -> TrackSample:
         gray = self._cv2.cvtColor(frame, self._cv2.COLOR_BGR2GRAY)
         faces = self._face.detectMultiScale(gray, scaleFactor=1.1, minNeighbors=5, minSize=(80, 80))
         if faces is None or len(faces) == 0:
-            return None
+            return _NO_TRACK
         x_pos, y_pos, width, height = max(faces, key=lambda item: int(item[2]) * int(item[3]))
         x_pos, y_pos, width, height = int(x_pos), int(y_pos), int(width), int(height)
         upper = gray[y_pos : y_pos + int(height * 0.65), x_pos : x_pos + width]
         if upper.size == 0:
-            return None
+            return _NO_TRACK
         detected = self._eye.detectMultiScale(upper, scaleFactor=1.1, minNeighbors=4, minSize=(18, 18))
         if detected is None or len(detected) == 0:
-            return None
-        ratios: list[tuple[float, float]] = []
+            return _NO_TRACK
+        points: list[tuple[float, float]] = []
+        areas: list[float] = []
+        openings: list[float] = []
         limit_y, limit_x = upper.shape[:2]
         for ex, ey, ew, eh in pick_eyes(detected, width, height):
+            opening = _openness_hw(eh, ew)
+            if opening is not None:
+                openings.append(opening)
             patch = upper[ey : min(ey + eh, limit_y), ex : min(ex + ew, limit_x)]
-            ratio = pupil_ratio(patch)
-            if ratio is not None:
-                ratios.append(ratio)
-        if not ratios:
-            return None
-        return (
-            sum(item[0] for item in ratios) / len(ratios),
-            sum(item[1] for item in ratios) / len(ratios),
-        )
+            measured = _pupil_spot(patch)
+            if measured is not None:
+                points.append(measured[0])
+                areas.append(measured[1])
+        return _track_from_parts(points, areas, openings)
 
-    def _read_yunet(self, frame: np.ndarray) -> tuple[float, float] | None:
+    def _sample_yunet(self, frame: np.ndarray) -> TrackSample:
         height, width = frame.shape[:2]
         self._yunet.setInputSize((width, height))
         _count, faces = self._yunet.detect(frame)
         if faces is None or len(faces) == 0:
-            return None
+            return _NO_TRACK
         face = max(faces, key=lambda row: float(row[2]) * float(row[3]))
         gray = self._cv2.cvtColor(frame, self._cv2.COLOR_BGR2GRAY)
-        return pupils_in_face(gray, face)
+        return _face_track(gray, face)
 
     def close(self) -> None:
         if self._cap is not None:
@@ -361,16 +370,19 @@ class MediaPipeTracker:
         self._cap = open_camera(camera_index=self.camera)
 
     def read(self) -> tuple[float, float] | None:
+        return self.read_sample().point
+
+    def read_sample(self) -> TrackSample:
         if self._cap is None or self._backend is None or self._cv2 is None:
-            return None
+            return _NO_TRACK
         ok, frame = self._cap.read()
         if not ok or frame is None:
-            return None
+            return _NO_TRACK
         rgb = self._cv2.cvtColor(frame, self._cv2.COLOR_BGR2RGB)
         landmarks = self._backend.landmarks(np.ascontiguousarray(rgb))
         if landmarks is None:
-            return None
-        return iris_ratio(landmarks)
+            return _NO_TRACK
+        return _landmark_sample(landmarks)
 
     def close(self) -> None:
         if self._cap is not None:
@@ -387,7 +399,7 @@ class TobiiTracker:
     def __init__(self) -> None:
         self.label = "tobii"
         self._tracker = None
-        self._latest: tuple[float, float] | None = None
+        self._gaze_sample: dict | None = None
 
     def open(self) -> None:
         try:
@@ -409,7 +421,13 @@ class TobiiTracker:
         self._tracker = tracker
 
     def read(self) -> tuple[float, float] | None:
-        return self._latest
+        return self.read_sample().point
+
+    def read_sample(self) -> TrackSample:
+        sample = self._gaze_sample
+        if sample is None:
+            return _NO_TRACK
+        return TrackSample(tobii_gaze_point(sample), None, _tobii_pupil(sample), None)
 
     def close(self) -> None:
         tracker = self._tracker
@@ -421,7 +439,7 @@ class TobiiTracker:
         tracker.unsubscribe_from(tr.EYETRACKER_GAZE_DATA, self._on_gaze)
 
     def _on_gaze(self, sample: dict) -> None:
-        self._latest = tobii_gaze_point(sample)
+        self._gaze_sample = dict(sample)
 
 
 def import_cv2():
@@ -498,6 +516,223 @@ def _eye_patch(gray: np.ndarray, eye_x: float, eye_y: float, face_w: float) -> n
     if x1 - x0 < 8 or y1 - y0 < 8:
         return None
     return gray[y0:y1, x0:x1]
+
+
+def _openness_hw(height: float, width: float) -> float | None:
+    if width <= 0 or height <= 0 or not math.isfinite(height) or not math.isfinite(width):
+        return None
+    return float(min(1.0, max(0.0, (height / width) / 0.5)))
+
+
+def _blink_flag(openness: float | None) -> bool | None:
+    if openness is None:
+        return None
+    return openness < LOW_OPEN
+
+
+def _mean_point(points: list[tuple[float, float]]) -> tuple[float, float] | None:
+    if not points:
+        return None
+    return (
+        sum(item[0] for item in points) / len(points),
+        sum(item[1] for item in points) / len(points),
+    )
+
+
+def _track_from_parts(
+    points: list[tuple[float, float]],
+    areas: list[float],
+    openings: list[float],
+) -> TrackSample:
+    point = _mean_point(points)
+    pupil = sum(areas) / len(areas) if areas else None
+    openness = sum(openings) / len(openings) if openings else None
+    return TrackSample(point, openness, pupil, _blink_flag(openness))
+
+
+def track_detected_face(gray: np.ndarray, face) -> TrackSample:
+    """Лицо YuNet: точка — доля кадра. Нет тёмного зрачка — глаз считаем прикрытым.
+
+    Квадрат вокруг точки глаза всегда одной формы, поэтому открытость из его
+    сторон не видна. Пятно зрачка есть у открытого глаза и пропадает у закрытого.
+    """
+    if gray.ndim != 2 or len(face) < 8:
+        return _NO_TRACK
+    frame_h, frame_w = gray.shape
+    face_x, face_y, face_w, face_h = (float(face[0]), float(face[1]), float(face[2]), float(face[3]))
+    if face_w < 20 or face_h < 20 or frame_w < 20 or frame_h < 20:
+        return _NO_TRACK
+    points: list[tuple[float, float]] = []
+    areas: list[float] = []
+    openings: list[float] = []
+    half = max(8, int(face_w * 0.12))
+    for index in (4, 6):
+        eye_x, eye_y = float(face[index]), float(face[index + 1])
+        if not _eye_on_face(eye_x, eye_y, face_x, face_y, face_w, face_h):
+            continue
+        x0 = max(0, int(round(eye_x)) - half)
+        y0 = max(0, int(round(eye_y)) - half)
+        x1 = min(frame_w, int(round(eye_x)) + half)
+        y1 = min(frame_h, int(round(eye_y)) + half)
+        if x1 - x0 < 8 or y1 - y0 < 8:
+            continue
+        patch = gray[y0:y1, x0:x1]
+        measured = _pupil_spot(patch)
+        if measured is None:
+            openings.append(LOW_OPEN * 0.5)
+            points.append((eye_x / frame_w, eye_y / frame_h))
+            continue
+        areas.append(measured[1])
+        openings.append(0.8)
+        pupil_x = x0 + measured[0][0] * (x1 - x0)
+        pupil_y = y0 + measured[0][1] * (y1 - y0)
+        points.append((pupil_x / frame_w, pupil_y / frame_h))
+    return _track_from_parts(points, areas, openings)
+
+
+def make_frame_tracker(cv2):
+    """Детектор кадра для роликов, где нет каскадов Хаара. На вход — BGR."""
+    path = _ensure_yunet()
+    detector = cv2.FaceDetectorYN.create(str(path), "", (320, 240))
+
+    def detect(frame: np.ndarray) -> TrackSample:
+        height, width = frame.shape[:2]
+        if width > 320:
+            scale = 320.0 / float(width)
+            frame = cv2.resize(frame, (320, max(1, int(round(height * scale)))))
+        detector.setInputSize((frame.shape[1], frame.shape[0]))
+        _count, faces = detector.detect(frame)
+        if faces is None or len(faces) == 0:
+            return _NO_TRACK
+        face = max(faces, key=lambda row: float(row[2]) * float(row[3]))
+        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+        return track_detected_face(gray, face)
+
+    return detect
+
+
+def _face_track(gray: np.ndarray, face) -> TrackSample:
+    if gray.ndim != 2 or len(face) < 8:
+        return _NO_TRACK
+    face_x, face_y, face_w, face_h = (float(face[0]), float(face[1]), float(face[2]), float(face[3]))
+    if face_w < 20 or face_h < 20:
+        return _NO_TRACK
+    points: list[tuple[float, float]] = []
+    areas: list[float] = []
+    openings: list[float] = []
+    for index in (4, 6):
+        eye_x, eye_y = float(face[index]), float(face[index + 1])
+        if not _eye_on_face(eye_x, eye_y, face_x, face_y, face_w, face_h):
+            continue
+        patch = _eye_patch(gray, eye_x, eye_y, face_w)
+        if patch is None:
+            continue
+        opening = _openness_hw(float(patch.shape[0]), float(patch.shape[1]))
+        if opening is not None:
+            openings.append(opening)
+        measured = _pupil_spot(patch)
+        if measured is not None:
+            points.append(measured[0])
+            areas.append(measured[1])
+    return _track_from_parts(points, areas, openings)
+
+
+def _landmark_sample(landmarks) -> TrackSample:
+    openness = _mean_openness(landmarks)
+    return TrackSample(iris_ratio(landmarks), openness, _mean_iris_radius(landmarks), _blink_flag(openness))
+
+
+def _eye_aspect(landmarks, corners: tuple[int, int], lids: tuple[int, int]) -> float | None:
+    needed = max(corners[0], corners[1], lids[0], lids[1])
+    if len(landmarks) <= needed:
+        return None
+    ax = float(landmarks[corners[0]].x)
+    ay = float(landmarks[corners[0]].y)
+    bx = float(landmarks[corners[1]].x)
+    by = float(landmarks[corners[1]].y)
+    width = math.hypot(bx - ax, by - ay)
+    if width < 1e-4 or not math.isfinite(width):
+        return None
+    tx = float(landmarks[lids[0]].x)
+    ty = float(landmarks[lids[0]].y)
+    ux = float(landmarks[lids[1]].x)
+    uy = float(landmarks[lids[1]].y)
+    height = math.hypot(ux - tx, uy - ty)
+    if not math.isfinite(height):
+        return None
+    return height / width
+
+
+def _mean_openness(landmarks) -> float | None:
+    aspects: list[float] = []
+    for corners, lids in ((_LEFT_CORNERS, _LEFT_LIDS), (_RIGHT_CORNERS, _RIGHT_LIDS)):
+        aspect = _eye_aspect(landmarks, corners, lids)
+        if aspect is not None:
+            aspects.append(aspect)
+    if not aspects:
+        return None
+    return float(min(1.0, max(0.0, (sum(aspects) / len(aspects)) / 0.3)))
+
+
+def _iris_radius_ratio(
+    landmarks,
+    center: int,
+    ring: tuple[int, ...],
+    corners: tuple[int, int],
+) -> float | None:
+    needed = max((center, *ring, corners[0], corners[1]))
+    if len(landmarks) <= needed:
+        return None
+    ax = float(landmarks[corners[0]].x)
+    ay = float(landmarks[corners[0]].y)
+    bx = float(landmarks[corners[1]].x)
+    by = float(landmarks[corners[1]].y)
+    width = math.hypot(bx - ax, by - ay)
+    if width < 1e-4 or not math.isfinite(width):
+        return None
+    cx = float(landmarks[center].x)
+    cy = float(landmarks[center].y)
+    radii: list[float] = []
+    for index in ring:
+        radius = math.hypot(float(landmarks[index].x) - cx, float(landmarks[index].y) - cy)
+        if math.isfinite(radius):
+            radii.append(radius)
+    if not radii:
+        return None
+    return (sum(radii) / len(radii)) / width
+
+
+def _mean_iris_radius(landmarks) -> float | None:
+    ratios: list[float] = []
+    for center, ring, corners in (
+        (_IRIS_LEFT, _LEFT_IRIS_RING, _LEFT_CORNERS),
+        (_IRIS_RIGHT, _RIGHT_IRIS_RING, _RIGHT_CORNERS),
+    ):
+        ratio = _iris_radius_ratio(landmarks, center, ring, corners)
+        if ratio is not None:
+            ratios.append(ratio)
+    if not ratios:
+        return None
+    return sum(ratios) / len(ratios)
+
+
+def _tobii_pupil(sample: dict) -> float | None:
+    diameters: list[float] = []
+    for side in ("left", "right"):
+        if not sample.get(f"{side}_pupil_validity"):
+            continue
+        raw = sample.get(f"{side}_pupil_diameter")
+        if raw is None:
+            continue
+        try:
+            value = float(raw)
+        except (TypeError, ValueError):
+            continue
+        if math.isfinite(value) and value > 0:
+            diameters.append(value)
+    if not diameters:
+        return None
+    return sum(diameters) / len(diameters)
 
 
 def _ensure_yunet() -> Path:

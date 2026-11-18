@@ -1,0 +1,4 @@
+# Только для обучения (py -3 -m object_concentration.train_state).
+# measure эти пакеты не импортирует: базовый классификатор работает на numpy.
+torch>=2.2
+mat73-reader>=0.1.1

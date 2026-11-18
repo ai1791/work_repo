@@ -15,8 +15,10 @@ from pathlib import Path
 
 import numpy as np
 
-from object_concentration.gaze import gaze_path_for, write_gaze
+from object_concentration.features import EyeSample
+from object_concentration.gaze import gaze_path_for, write_eye_table, write_gaze
 from object_concentration.generate import draw_gaze
+from object_concentration.state_report import assess, format_state_line
 from object_concentration.track import (
     GazeMap,
     fit_gaze_map,
@@ -99,8 +101,8 @@ def capture_gaze(
             gaze_map = identity_map(width, height)
             print(f"Трекер: {tracker.label}. Калибровки нет, ролик на весь экран.")
         print("Запись взгляда. Q или Esc прерывают её и не сохраняют CSV.")
-        gazes, lost = _play(cv2, tracker, frames, window, gaze_map, rate)
-        _publish_gaze(gaze_file, gazes)
+        gazes, lost, channels = _play(cv2, tracker, frames, window, gaze_map, rate)
+        _publish_gaze(gaze_file, gazes, channels, rate)
         result = CaptureResult(path=gaze_file, frames=len(gazes), lost=lost, tracker=tracker.label)
     finally:
         try:
@@ -307,19 +309,46 @@ def _play(cv2, tracker, frames: list[np.ndarray], window: str, gaze_map: GazeMap
     height, width = frames[0].shape[:2]
     gazes: list[tuple[int, int]] = []
     misses: list[bool] = []
+    channels: list[tuple[float | None, float | None, bool | None]] = []
     smoothed: tuple[float, float] | None = None
-    start = time.perf_counter()
+    started = time.perf_counter()
+    live: list[EyeSample] = []
+    next_report = started + 1.0
     for index, frame in enumerate(frames):
-        ratio = _track_until(cv2, tracker, window, frame, gaze_map, start + (index + 1) / fps)
+        ratio, openness, pupil, blink, next_report = _track_until(
+            cv2,
+            tracker,
+            window,
+            frame,
+            gaze_map,
+            started + (index + 1) / fps,
+            live,
+            started,
+            next_report,
+        )
         point, smoothed, missed = resolve_point(ratio, gaze_map, smoothed, width, height)
         gazes.append(point)
         misses.append(bool(missed))
-    return _fill_leading(gazes, misses), sum(misses)
+        channels.append((openness, pupil, blink))
+    return _fill_leading(gazes, misses), sum(misses), channels
 
 
-def _track_until(cv2, tracker, window: str, frame: np.ndarray, gaze_map: GazeMap, deadline: float):
+def _track_until(
+    cv2,
+    tracker,
+    window: str,
+    frame: np.ndarray,
+    gaze_map: GazeMap,
+    deadline: float,
+    live: list[EyeSample],
+    started: float,
+    next_report: float,
+):
     """Последнее показание, пока на экране именно этот кадр. Крестик — сырая точка, в CSV попадёт сглаженная."""
     ratio = None
+    openness: float | None = None
+    pupil: float | None = None
+    blink: bool | None = None
     while True:
         preview = frame
         if ratio is not None:
@@ -327,9 +356,19 @@ def _track_until(cv2, tracker, window: str, frame: np.ndarray, gaze_map: GazeMap
             if mapped is not None:
                 preview = draw_gaze(frame, mapped[0], mapped[1])
         _blit(cv2, window, preview, None, "REC   Q stop")
-        fresh = tracker.read()
-        if fresh is not None:
-            ratio = fresh
+        point, sample_open, sample_pupil, sample_blink = _poll_tracker(tracker)
+        if point is not None:
+            ratio = point
+        # Промах трекера не стирает уже снятые на этом кадре зрачок, веко и моргание.
+        if (
+            point is not None
+            or sample_open is not None
+            or sample_pupil is not None
+            or sample_blink is not None
+        ):
+            openness, pupil, blink = sample_open, sample_pupil, sample_blink
+        _remember_eye(live, started, point, gaze_map, sample_open, sample_pupil, sample_blink)
+        next_report = _emit_state(live, next_report)
         remaining_ms = int((deadline - time.perf_counter()) * 1000)
         # waitKey нужен и на опоздавшем кадре: иначе окно не обновляется и Q не читается
         if remaining_ms <= 0:
@@ -338,14 +377,117 @@ def _track_until(cv2, tracker, window: str, frame: np.ndarray, gaze_map: GazeMap
             key = cv2.waitKey(min(15, remaining_ms))
         _raise_if_quit(cv2, window, key)
         if remaining_ms <= 0:
-            return ratio
+            return ratio, openness, pupil, blink, next_report
 
 
-def _publish_gaze(path: Path, gazes: list[tuple[int, int]]) -> None:
-    """Сначала временный файл, потом замена. Обрыв записи не портит уже лежащий CSV."""
+def _poll_tracker(tracker):
+    """Точка как у read(). Если есть read_sample(), камеру второй раз не открываем."""
+    read_sample = getattr(tracker, "read_sample", None)
+    if callable(read_sample):
+        sample = read_sample()
+        return sample.point, sample.openness, sample.pupil, sample.blink
+    return tracker.read(), None, None, None
+
+
+def _remember_eye(live, started, point, gaze_map, openness, pupil, blink) -> None:
+    """Сэмпл живого ряда: секунды от старта ролика, не номер кадра."""
+    x_value = None
+    y_value = None
+    valid = False
+    if point is not None:
+        mapped = gaze_map.apply(point[0], point[1])
+        if mapped is not None:
+            x_value = float(mapped[0])
+            y_value = float(mapped[1])
+            valid = True
+    live.append(
+        EyeSample(
+            t=time.perf_counter() - started,
+            x=x_value,
+            y=y_value,
+            valid=valid,
+            openness=openness,
+            pupil=pupil,
+            blink=blink,
+        )
+    )
+
+
+def _covering_ten_seconds(samples: list[EyeSample]) -> list[EyeSample]:
+    """Живые часы не стоят на сетке кадра.
+
+    Окно берётся, только если у хвоста есть точка почти ровно на «сейчас минус 10 с».
+    Запись уже длиннее 10 с, а ближайшее показание рядом — копируется на эту границу.
+    """
+    finite = [sample for sample in samples if math.isfinite(sample.t)]
+    if len(finite) < 2:
+        return samples
+    last = max(sample.t for sample in finite)
+    first = min(sample.t for sample in finite)
+    if last - first < 10.0 - 1e-6:
+        return samples
+    anchor = last - 10.0
+    if any(abs(sample.t - anchor) <= 1e-6 for sample in finite):
+        return samples
+    nearest = min(finite, key=lambda sample: abs(sample.t - anchor))
+    # Дальше пятой доли секунды это уже дырка в записи, а не шаг опроса.
+    if abs(nearest.t - anchor) > 0.2:
+        return samples
+    return samples + [
+        EyeSample(
+            t=anchor,
+            x=nearest.x,
+            y=nearest.y,
+            valid=nearest.valid,
+            openness=nearest.openness,
+            pupil=nearest.pupil,
+            blink=nearest.blink,
+        )
+    ]
+
+
+def _emit_state(live: list[EyeSample], next_report: float) -> float:
+    now = time.perf_counter()
+    if now < next_report:
+        return next_report
+    print(format_state_line(assess(_covering_ten_seconds(live))))
+    return now + 1.0
+
+
+def _publish_gaze(
+    path: Path,
+    gazes: list[tuple[int, int]],
+    channels: list[tuple[float | None, float | None, bool | None]],
+    fps: float,
+) -> None:
+    """Сначала временный файл, потом замена. Обрыв записи не портит уже лежащий CSV.
+
+    Нет зрачка, открытости и моргания ни на одном кадре — остаются столбцы frame,x,y.
+    Иначе одна строка на кадр: t = номер / fps, x,y — пиксели кадра.
+    """
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_name(path.name + ".tmp")
-    write_gaze(temporary, gazes)
+    if any(
+        openness is not None or pupil is not None or blink is not None
+        for openness, pupil, blink in channels
+    ):
+        samples = [
+            EyeSample(
+                t=index / fps,
+                x=float(x_pixel),
+                y=float(y_pixel),
+                valid=True,
+                openness=openness,
+                pupil=pupil,
+                blink=blink,
+            )
+            for index, ((x_pixel, y_pixel), (openness, pupil, blink)) in enumerate(
+                zip(gazes, channels)
+            )
+        ]
+        write_eye_table(temporary, samples, fps)
+    else:
+        write_gaze(temporary, gazes)
     temporary.replace(path)
 
 

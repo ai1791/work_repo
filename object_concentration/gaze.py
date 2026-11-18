@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from object_concentration.detect import FrameHit
+from object_concentration.features import EyeSample
 
 # Допуск вокруг прямоугольника объекта, в пикселях.
 # 32 px покрывает ближние промахи записанного тестового ряда и не захватывает взгляды далеко от полоски.
@@ -81,6 +82,81 @@ def read_gaze(path: str | Path) -> list[tuple[int, int]]:
     if not gazes:
         raise ValueError("В файле взгляда нет кадров")
     return gazes
+
+
+# write_gaze и read_gaze по-прежнему только frame,x,y. Лишние столбцы read_gaze не читает.
+def read_eye_table(path: str | Path, fps: float) -> list[EyeSample]:
+    """Столбцы x,y обязательны. frame если есть, иначе номер строки с нуля.
+    t = frame / fps. Опционально pupil, openness, blink (1/0/пусто -> True/False/None).
+    Нет столбца — поле None. Пустой файл и fps<=0 — ValueError на русском, в стиле существующих сообщений gaze.py.
+    valid = конечные x и y."""
+    if not math.isfinite(fps) or fps <= 0:
+        raise ValueError("Частота кадров должна быть положительной")
+    file_path = Path(path)
+    if not file_path.is_file():
+        raise FileNotFoundError(f"Файл взгляда не найден: {file_path}")
+    samples: list[EyeSample] = []
+    with file_path.open(encoding="utf-8", newline="") as handle:
+        reader = csv.DictReader(handle)
+        if reader.fieldnames is None:
+            raise ValueError("В файле взгляда нет кадров")
+        if "x" not in reader.fieldnames or "y" not in reader.fieldnames:
+            raise ValueError("В файле взгляда нужны столбцы x и y")
+        has_frame = "frame" in reader.fieldnames
+        has_pupil = "pupil" in reader.fieldnames
+        has_open = "openness" in reader.fieldnames
+        has_blink = "blink" in reader.fieldnames
+        for index, row in enumerate(reader):
+            if has_frame:
+                frame_value = _optional_float(row.get("frame"), "frame")
+                frame = float(index) if frame_value is None else frame_value
+            else:
+                frame = float(index)
+            x_value = _optional_float(row.get("x"), "x")
+            y_value = _optional_float(row.get("y"), "y")
+            pupil = _optional_float(row.get("pupil"), "pupil") if has_pupil else None
+            openness = _optional_float(row.get("openness"), "openness") if has_open else None
+            blink = _optional_blink(row.get("blink")) if has_blink else None
+            samples.append(
+                EyeSample(
+                    t=frame / fps,
+                    x=x_value,
+                    y=y_value,
+                    valid=x_value is not None and y_value is not None,
+                    openness=openness,
+                    pupil=pupil,
+                    blink=blink,
+                )
+            )
+    if not samples:
+        raise ValueError("В файле взгляда нет кадров")
+    return samples
+
+
+def write_eye_table(path: str | Path, samples: list[EyeSample], fps: float) -> None:
+    """Столбцы frame,x,y,pupil,openness,blink. frame = round(t * fps).
+    None пишется пустой клеткой. blink True/False -> 1/0."""
+    if not math.isfinite(fps) or fps <= 0:
+        raise ValueError("Частота кадров должна быть положительной")
+    file_path = Path(path)
+    with file_path.open("w", encoding="utf-8", newline="") as handle:
+        writer = csv.writer(handle)
+        writer.writerow(["frame", "x", "y", "pupil", "openness", "blink"])
+        for sample in samples:
+            if sample.blink is None:
+                blink_cell = ""
+            else:
+                blink_cell = "1" if sample.blink else "0"
+            writer.writerow(
+                [
+                    int(round(sample.t * fps)),
+                    _cell_text(sample.x),
+                    _cell_text(sample.y),
+                    _cell_text(sample.pupil),
+                    _cell_text(sample.openness),
+                    blink_cell,
+                ]
+            )
 
 
 def score_gaze(
@@ -156,3 +232,45 @@ def _inside(gaze_x: int, gaze_y: int, box: tuple[int, int, int, int]) -> bool:
     return (x0 - _BOX_MARGIN) <= gaze_x < (x1 + _BOX_MARGIN) and (y0 - _BOX_MARGIN) <= gaze_y < (
         y1 + _BOX_MARGIN
     )
+
+
+def _cell_text(value: float | None) -> str:
+    if value is None or not math.isfinite(value):
+        return ""
+    number = float(value)
+    rounded = round(number)
+    if abs(number - rounded) <= 1e-9:
+        return str(int(rounded))
+    return repr(number)
+
+
+def _optional_float(cell: str | None, label: str) -> float | None:
+    if cell is None:
+        return None
+    text = cell.strip()
+    if text == "":
+        return None
+    try:
+        value = float(text)
+    except ValueError as exc:
+        raise ValueError(f"В файле взгляда нечисловое значение столбца {label}") from exc
+    if not math.isfinite(value):
+        return None
+    return value
+
+
+def _optional_blink(cell: str | None) -> bool | None:
+    if cell is None:
+        return None
+    text = cell.strip()
+    if text == "":
+        return None
+    try:
+        value = float(text)
+    except ValueError as exc:
+        raise ValueError("В файле взгляда столбец blink должен быть 1, 0 или пустым") from exc
+    if value == 1.0:
+        return True
+    if value == 0.0:
+        return False
+    raise ValueError("В файле взгляда столбец blink должен быть 1, 0 или пустым")
