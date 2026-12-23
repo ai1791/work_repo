@@ -452,7 +452,7 @@ def import_cv2():
     return cv2
 
 
-def open_camera(camera_index: int):
+def open_camera(camera_index: int, fps: float | None = None):
     cv2 = import_cv2()
     capture = None
     if sys.platform == "win32":
@@ -466,6 +466,9 @@ def open_camera(camera_index: int):
         capture.release()
         raise RuntimeError(f"Веб-камера {camera_index} не открылась")
     capture.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+    if fps:
+        # Запрос, не гарантия: устройство может оставить свою частоту.
+        capture.set(cv2.CAP_PROP_FPS, fps)
     for _ in range(5):
         capture.read()
     return capture

@@ -1,0 +1,4 @@
+-r requirements-exercise.txt
+scipy>=1.15
+statsmodels>=0.14.4
+matplotlib>=3.9

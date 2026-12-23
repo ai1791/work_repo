@@ -8,6 +8,7 @@ from pathlib import Path
 from object_concentration import format_report, measure_video
 from object_concentration.capture import capture_gaze
 from object_concentration.detect import detect_frame
+from object_concentration.exercise import add_commands, run_exercise, make_report
 from object_concentration.features import EyeSample, baseline_pupil, window_features
 from object_concentration.gaze import (
     format_gaze_report,
@@ -17,6 +18,7 @@ from object_concentration.gaze import (
     score_gaze,
 )
 from object_concentration.generate import generate_video
+from object_concentration.research_cli import add_research_commands
 from object_concentration.state_report import assess, format_state_report
 from object_concentration.video import read_video, video_fps
 
@@ -62,9 +64,11 @@ def _state_windows(samples: list[EyeSample]) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Степень концентрации объекта, который удерживают на линии"
+        description="Упражнение с двумя рукоятками и анализ движения и взгляда"
     )
     commands = parser.add_subparsers(dest="command", required=True)
+    add_commands(commands)
+    add_research_commands(commands)
 
     generate = commands.add_parser("generate", help="Собрать пример видео с движением объекта")
     generate.add_argument("-o", "--output", type=Path, default=Path("object_concentration/sample.avi"))
@@ -135,6 +139,18 @@ def main(argv: list[str] | None = None) -> int:
 
     args = parser.parse_args(argv)
     try:
+        if hasattr(args, "research_handler"):
+            try:
+                args.research_handler(args)
+            except ImportError as exc:
+                raise RuntimeError(f"Установите зависимости из requirements-research.txt: {exc}") from exc
+            return 0
+        if args.command in ("exercise", "report"):
+            path = run_exercise(args) if args.command == "exercise" else args.session
+            if path is not None:
+                make_report(path, video_fps=args.video_fps)
+                print(f"Отчёт: {(path / 'report.html').resolve()}")
+            return 0
         if args.command == "generate":
             args.output.parent.mkdir(parents=True, exist_ok=True)
             points = generate_video(args.output, fps=args.fps, preview_dir=args.preview)

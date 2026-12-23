@@ -151,9 +151,37 @@ def _enable_dpi() -> None:
                 return
 
 
+def cover_pygame() -> None:
+    """Растягивает окно Pygame на монитор устройства, если осталась рамка."""
+    if sys.platform != "win32":
+        return
+    try:
+        import pygame
+        hwnd = pygame.display.get_wm_info().get("window")
+    except Exception:
+        return
+    if hwnd:
+        _cover_hwnd(hwnd)
+
+
 def _cover_screen(window: str) -> None:
     """Убирает рамку OpenCV и растягивает окно на монитор, где оно уже показано."""
     if not getattr(_cover_screen, "active", False) or sys.platform != "win32":
+        return
+    import ctypes
+    from ctypes import wintypes
+
+    user32 = ctypes.windll.user32
+    user32.FindWindowW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR]
+    user32.FindWindowW.restype = wintypes.HWND
+    hwnd = user32.FindWindowW(None, window)
+    if hwnd:
+        _cover_hwnd(hwnd)
+
+
+def _cover_hwnd(hwnd) -> None:
+    """Убирает заголовок и ставит окно на весь монитор, где оно уже показано."""
+    if sys.platform != "win32" or not hwnd:
         return
     import ctypes
     from ctypes import wintypes
@@ -176,11 +204,6 @@ def _cover_screen(window: str) -> None:
             ("dwFlags", ctypes.c_ulong),
         )
 
-    user32.FindWindowW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR]
-    user32.FindWindowW.restype = wintypes.HWND
-    hwnd = user32.FindWindowW(None, window)
-    if not hwnd:
-        return
     user32.MonitorFromWindow.argtypes = [wintypes.HWND, ctypes.c_uint]
     user32.MonitorFromWindow.restype = wintypes.HMONITOR
     user32.GetMonitorInfoW.argtypes = [wintypes.HMONITOR, ctypes.POINTER(_MonitorInfo)]

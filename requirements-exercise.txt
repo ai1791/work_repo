@@ -1,0 +1,7 @@
+-r object_concentration/requirements.txt
+pygame-ce>=2.5.3
+av>=14.2
+filelock>=3.16
+plotly>=6.0
+mediapipe>=0.10.30
+opencv-contrib-python>=4.10

@@ -1,0 +1,9 @@
+__pycache__/
+*.py[cod]
+.venv/
+*.avi
+preview/
+data/
+sessions/
+research/
+.pytest_cache/
